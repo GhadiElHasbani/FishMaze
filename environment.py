@@ -15,6 +15,8 @@ import shapely
 
 from gymnasium.envs.registration import register
 
+from distribution_generator import Distribution
+
 register(
     id="environment-v0",
     entry_point="environment:MazeEnv",
@@ -49,15 +51,46 @@ class MazeEnv(gym.Env):
                  draw_sightlines: bool = True,
                  reward_radius: float = 6., #make sure it is bigger than step_length/2
                  include_along_action: bool = True,
-                 stay_in_along_for_n_steps: int = 1
+                 stay_in_along_for_n_steps: int = 1,
+                 probability_obtuse: float = 0.8,
+                 along_action_epsilon: float = 0,
+                 smart_forward_action: bool = True,
+                 smart_forward_duration_dist: Distribution = None,
+                 terminate_at_reward: bool = False,
+                 terminate_after_n_steps: int = 10000,
+                 do_not_terminate: bool = False
                  ):
         self.positions = []
+
         self.draw_sightlines = draw_sightlines
+
         self.reward_radius = reward_radius
+
         self.include_along_action = include_along_action
         self.stay_in_along_for_n_steps = stay_in_along_for_n_steps
         self.started_along_action = False
+        self.only_along_possible = False
+        self.probability_obtuse = probability_obtuse
         self.stay_along_count = 0
+        self.epsilon = along_action_epsilon
+
+        self.smart_forward_action = smart_forward_action
+        if not self.smart_forward_action:
+            self.smart_forward_duration_dist = smart_forward_duration_dist
+        elif smart_forward_duration_dist is None:
+            self.smart_forward_duration_dist = Distribution(binomial_distribution,
+                                                            {'n': 15, 'p': 0.5, 'bounds': (1, np.inf)},
+                                                            None).generator()
+        else:
+            self.smart_forward_duration_dist = smart_forward_duration_dist.generator()
+        self.started_forward_action = False
+        self.stay_forward_count = 0
+        self.current_forward_duration = 1
+
+        self.terminate_at_reward = terminate_at_reward
+        self.terminate_after_n_steps = terminate_after_n_steps
+        self.do_not_terminate = do_not_terminate
+        self.steps_taken = 0
 
         self.window_size = 512  # The size of the PyGame window
 
@@ -74,7 +107,6 @@ class MazeEnv(gym.Env):
             }
         )
         self.fixed_target_location = fixed_target_location
-
 
         # We have 3 actions, corresponding to "right", "forward", "left", "stop"
         self.action_space = spaces.Discrete(N_ACTIONS)
@@ -112,6 +144,10 @@ class MazeEnv(gym.Env):
         else:
             self.arcs = None
 
+        self.arc_entered_step = [[] for _ in range(len(self.arcs))]
+        self.in_arc_duration = [[] for _ in range(len(self.arcs))]
+        self.reward_acheived_while_in_arc = [[] for _ in range(len(self.arcs))]
+
         assert render_mode is None or render_mode in self.metadata["render_modes"]
         self.render_mode = render_mode
 
@@ -125,33 +161,47 @@ class MazeEnv(gym.Env):
         self.window = None
         self.clock = None
 
+
         self.reset()
 
-    def get_tangent_angle_to_nearest_bound(self, take_obtuse: bool = False) -> float:
+    def get_tangent_angle_to_nearest_bound(self, probability_obtuse: float = 0.8) -> float:
         current_position = shapely.Point(*self.tmp_agent_location)
-        extension = get_point_on_circle(center=np.array([0, 0]),
+        extension = get_point_on_circle(center=self.tmp_agent_location,
                                         radius=self.sight_line_length,
                                         angle=np.pi / 2,
-                                        reference_point=self.tmp_previous_position - self.tmp_agent_location)
+                                        reference_point=self.tmp_previous_position) - self.tmp_agent_location
         extended_current_position = self.tmp_agent_location + extension
-        current_trajectory = shapely.geometry.LineString([shapely.Point(*self.tmp_previous_position), shapely.Point(*extended_current_position)])
+        current_trajectory = shapely.geometry.LineString([shapely.Point(*self.tmp_agent_location), shapely.Point(*extended_current_position)])
         polygon = shapely.polygonize(self.segments).geoms[0]
 
-        distance_walls = polygon.exterior.intersection(current_trajectory).distance(current_position)
-        distances_arcs = np.array([arc.intersection(current_trajectory).distance(current_position) for arc in self.arcs])
+        if self.only_along_possible:
+            distance_walls = polygon.exterior.intersection(current_trajectory).distance(current_position)
+            distances_arcs = np.array([arc.intersection(current_trajectory).distance(current_position) for arc in self.arcs])
+        else:
+            distance_walls = polygon.exterior.distance(current_position)
+            distances_arcs = np.array([arc.distance(current_position) for arc in self.arcs])
+
         distances_arcs[np.argwhere(np.isnan(distances_arcs))] = self.sight_line_length
         min_distance_arcs = np.argmin(distances_arcs)
 
         if distance_walls < distances_arcs[min_distance_arcs]:
-            distances_walls = np.array([segment.intersection(current_trajectory).distance(current_position) for segment in self.segments])
-            distances_walls[np.argwhere(np.isnan(distances_walls))] = self.sight_line_length
-            bound = self.segments[np.argmin(distances_walls)]
-            intersection_point = np.array(shapely.intersection(current_trajectory, bound).coords[0])
+            if self.only_along_possible:
+                distances_walls = np.array([segment.intersection(current_trajectory).distance(current_position) for segment in self.segments])
+                distances_walls[np.argwhere(np.isnan(distances_walls))] = self.sight_line_length
+                bound = self.segments[np.argmin(distances_walls)]
+                intersection_point = np.array(shapely.intersection(current_trajectory, bound).coords[0])
+            else:
+                distances_walls = np.array([segment.distance(current_position) for segment in self.segments])
+                bound = self.segments[np.argmin(distances_walls)]
+                intersection_point = np.array(bound.interpolate(bound.project(current_position)).coords[0])#fill this
             previous_point = bound.coords[0]
             next_point = bound.coords[1]
         elif distances_arcs[min_distance_arcs] < self.sight_line_length:
             bound = self.arcs[min_distance_arcs]
-            intersection_point = shapely.intersection(current_trajectory, bound)
+            if self.only_along_possible:
+                intersection_point = shapely.intersection(current_trajectory, bound)
+            else:
+                intersection_point = bound.interpolate(bound.project(current_position))
             try:
                 intersection_point = np.array(intersection_point.geoms[0].coords[0])
             except AttributeError:
@@ -171,9 +221,12 @@ class MazeEnv(gym.Env):
                 adjacent_point = [previous_point, next_point][np.random.choice([0, 1])]
             else:
                 if previous_point_angle > next_point_angle:
-                    adjacent_point = previous_point if take_obtuse else next_point
+                    obtuse_point = previous_point
+                    acute_point = next_point
                 else:
-                    adjacent_point = next_point if take_obtuse else previous_point
+                    obtuse_point = next_point
+                    acute_point = previous_point
+                adjacent_point = [obtuse_point, acute_point][np.random.choice([0, 1], p=[probability_obtuse, 1-probability_obtuse])]
         elif previous_point is not None or next_point is not None:
             if previous_point is None:
                 adjacent_point = next_point
@@ -189,10 +242,10 @@ class MazeEnv(gym.Env):
     def compute_along_action(self):
         self.tmp_previous_position = self.previous_position
         self.tmp_agent_location = self._agent_location
-        along_action = get_point_on_circle(center=np.array([0, 0]),
+        along_action = get_point_on_circle(center=self._agent_location,
                                            radius=self.sight_line_length,
                                            angle=np.pi / 2,
-                                           reference_point=self.previous_position - self._agent_location)
+                                           reference_point=self.previous_position) - self._agent_location
         current_trajectory = shapely.geometry.LineString([shapely.Point(*self._agent_location),
                                                           shapely.Point(*self._agent_location + along_action)])
         polygon = shapely.polygonize(self.segments).geoms[0].exterior
@@ -200,60 +253,59 @@ class MazeEnv(gym.Env):
         while current_trajectory.intersects(polygon) or np.any(
                 [current_trajectory.intersects(arc) for arc in self.arcs]):
             count += 1
-            if count < 3:
-                tangent_angle = self.get_tangent_angle_to_nearest_bound()
-            else:
-                tangent_angle = self.get_tangent_angle_to_nearest_bound(take_obtuse=True)
-            along_action = get_point_on_circle(center=np.array([0, 0]),
+            tangent_angle = self.get_tangent_angle_to_nearest_bound(probability_obtuse=self.probability_obtuse)
+            along_action = get_point_on_circle(center=self._agent_location,
                                                radius=self.step_length,
                                                angle=tangent_angle - np.pi / 2,
-                                               reference_point=self.previous_position - self._agent_location) if tangent_angle is not None else np.array(
-                [0, 0])
+                                               reference_point=self.previous_position) - self._agent_location if tangent_angle is not None else np.array([0, 0])
+
             current_trajectory = shapely.geometry.LineString([shapely.Point(*self._agent_location),
                                                               shapely.Point(*self._agent_location + along_action)])
             if current_trajectory.intersects(shapely.polygonize(self.segments).geoms[0].exterior) or np.any(
                     [current_trajectory.intersects(arc) for arc in self.arcs]):
-                along_action = get_point_on_circle(center=np.array([0, 0]),
+                along_action = get_point_on_circle(center=self._agent_location,
                                                    radius=self.step_length,
                                                    angle=3 * np.pi / 2 - tangent_angle,
-                                                   reference_point=self.previous_position - self._agent_location) if tangent_angle is not None else np.array(
-                    [0, 0])
+                                                   reference_point=self.previous_position) - self._agent_location if tangent_angle is not None else np.array([0, 0])
                 current_trajectory = shapely.geometry.LineString([shapely.Point(*self._agent_location),
                                                                   shapely.Point(*self._agent_location + along_action)])
             self.tmp_previous_position = self._agent_location
-            new_position = shapely.Point(*self._agent_location + along_action)
             if current_trajectory.intersects(polygon):
                 self.tmp_agent_location = np.array(current_trajectory.intersection(polygon).coords[0])
             elif np.any([current_trajectory.intersects(arc) for arc in self.arcs]):
-                self.tmp_agent_location = np.array(new_position.intersection(
-                    self.arcs[np.argwhere([current_trajectory.intersects(arc) for arc in self.arcs])[0][0]]).coords)
+                self.tmp_agent_location = np.array(current_trajectory.intersection(self.arcs[np.argwhere([current_trajectory.intersects(arc) for arc in self.arcs])[0][0]]).coords[0])
             else:
                 self.tmp_agent_location = None
         if current_trajectory.intersects(shapely.polygonize(self.segments).geoms[0].exterior) or np.any(
                 [current_trajectory.intersects(arc) for arc in self.arcs]):
-            print(current_trajectory.intersects(shapely.polygonize(self.segments).geoms[0].exterior), np.any(
-                [current_trajectory.intersects(arc) for arc in self.arcs]))
-            print(np.rad2deg(tangent_angle))
             raise (ValueError("Crosses boundary"))
 
         return along_action
 
     def update_actions(self):
-        along_action = self.compute_along_action()
+        if not self.started_along_action and self.stay_along_count < self.stay_in_along_for_n_steps:
+            along_action = self.compute_along_action()
+        else:
+            along_action = self._action_to_direction[4]
+            current_trajectory = shapely.geometry.LineString([shapely.Point(*self._agent_location),
+                                                              shapely.Point(*self._agent_location + along_action)])
+            if current_trajectory.intersects(shapely.polygonize(self.segments).geoms[0].exterior) or np.any(
+                    [current_trajectory.intersects(arc) for arc in self.arcs]):
+                along_action = self.compute_along_action()
 
         self._action_to_direction = {
-            Actions.RIGHT.value: get_point_on_circle(center=np.array([0, 0]),
+            Actions.RIGHT.value: get_point_on_circle(center=self._agent_location,
                                                      radius=self.step_length,
-                                                     angle=np.deg2rad(10),
-                                                     reference_point=self.previous_position - self._agent_location),
-            Actions.FORWARD.value: get_point_on_circle(center=np.array([0, 0]),
+                                                     angle=np.deg2rad(90-10),
+                                                     reference_point=self.previous_position) - self._agent_location,
+            Actions.FORWARD.value: get_point_on_circle(center=self._agent_location,
                                                        radius=self.step_length,
                                                        angle=np.pi / 2,
-                                                       reference_point=self.previous_position - self._agent_location),
-            Actions.LEFT.value: get_point_on_circle(center=np.array([0, 0]),
+                                                       reference_point=self.previous_position) - self._agent_location,
+            Actions.LEFT.value: get_point_on_circle(center=self._agent_location,
                                                     radius=self.step_length,
                                                     angle=np.deg2rad(10+90),
-                                                    reference_point=self.previous_position - self._agent_location),
+                                                    reference_point=self.previous_position) - self._agent_location,
             Actions.STOP.value: np.array([0, 0]),
             Actions.ALONG.value: np.array([0, 0]) if self.walls is None and self.arcs is None else along_action
         }
@@ -266,7 +318,7 @@ class MazeEnv(gym.Env):
                                                                                   reference_point=self.previous_position))])
                            for angle in np.deg2rad(np.linspace(self.field_of_view[0], self.field_of_view[1], self.fov_resolution))]
 
-    def update_agent_position(self, action): #@fix by adding action masking
+    def update_agent_position(self, action):
         # Map the action (element of {0,1,2,3}) to the direction we walk in
         self.positions.append(self._agent_location)
         direction = self._action_to_direction[action]
@@ -371,29 +423,70 @@ class MazeEnv(gym.Env):
             "previous_position": self.previous_position
         }
 
+    def update_agent_arc_info(self):
+        in_arc = [False for _ in range(len(self.arcs))]
+        # Check time spent in arc
+        for i, arc in enumerate(self.arc_polygons):
+            if arc.contains(shapely.Point(*self._agent_location)):
+                if in_arc[i]:
+                    self.in_arc_duration[i][-1] += 1
+                    if reward > 0:
+                        self.reward_acheived_while_in_arc[i][-1] += 1
+                else:
+                    self.arc_entered_step[i].append(self.steps_taken)
+                    self.in_arc_duration[i].append(1)
+                    self.reward_acheived_while_in_arc[i].append(0)
+                    in_arc[i] = True
+            else:
+                if in_arc[i]:
+                    in_arc[i] = False
+
     def action_masks(self):
         action_mask = np.ones(N_ACTIONS)
+        action_mask[-1] = 0
+        forward_safe = True
         for action in range(N_ACTIONS - 1):
             direction = self._action_to_direction[action]
             # We use `np.clip` to make sure we don't leave the grid
             agent_trajectory = shapely.LineString([self._agent_location, self._agent_location + direction])
+
             if (np.any([agent_trajectory.intersects(segment) for segment in self.segments]) or
                     np.any([agent_trajectory.intersects(arc) for arc in self.arcs])):
                 action_mask[action] = 0
+                if action == 1:
+                    forward_safe = False
 
-        if self.started_along_action and self.stay_along_count <= self.stay_in_along_for_n_steps:
-            action_mask = np.zeros(N_ACTIONS)
-            action_mask[N_ACTIONS - 1] = 1
+        if self.include_along_action:
+            #if np.sum(action_mask[:N_ACTIONS - 1]) <= 1:
+            #    self.only_along_possible = True
+            #else:
+            #    self.only_along_possible = False
 
-        if np.sum(action_mask[:N_ACTIONS - 1]) > 1 or not self.include_along_action:
-            action_mask[N_ACTIONS - 1] = 0
-            self.stay_along_count = 0
-            self.started_along_action = False
+            if self.started_along_action:
+                if self.stay_along_count >= self.stay_in_along_for_n_steps:
+                    action_mask[-1] = 0
+                    self.stay_along_count = 0
+                    self.started_along_action = False
+                else:
+                    action_mask = np.zeros(N_ACTIONS)
+                    action_mask[-2:] = 1
+            if not self.started_along_action and (np.sum(action_mask[:N_ACTIONS - 1]) <= 1
+                                                  or min(
+                        [segment.distance(shapely.Point(*self._agent_location)) for segment in
+                         self.segments]) <= self.epsilon):
 
-        if action_mask[N_ACTIONS - 1] == 1:
-            self.stay_along_count += 1
-            self.started_along_action = True
+                #action_mask = np.zeros(N_ACTIONS)
+                action_mask[-1] = 1
+                self.stay_along_count = 0
 
+        if self.smart_forward_action:
+            if self.started_forward_action:
+                if self.stay_forward_count >= self.current_forward_duration:
+                    self.started_forward_action = False
+                    self.stay_forward_count = 0
+                elif forward_safe:
+                    action_mask[:-1] = 0
+                    action_mask[1] = 1
 
         return action_mask.astype(bool).tolist()
 
@@ -425,20 +518,34 @@ class MazeEnv(gym.Env):
         return observation, info
 
     def step(self, action):
+        if action == N_ACTIONS - 1 and self.include_along_action:
+            self.stay_along_count += 1
+            self.started_along_action = True
+        if action == 1 and self.smart_forward_action:
+            if self.stay_forward_count == 0:
+                self.current_forward_duration = next(self.smart_forward_duration_dist)
+            self.started_forward_action = True
+            self.stay_forward_count += 1
 
+        self.steps_taken += 1
         self.update_agent_position(action)
 
         # An episode is done iff the agent has reached the target
-        terminated = self.target_patch.contains(shapely.Point(self._agent_location))
+        at_target = self.target_patch.contains(shapely.Point(self._agent_location))
+        terminated = at_target if self.terminate_at_reward else self.terminate_after_n_steps <= self.steps_taken
+        if self.do_not_terminate:
+            terminated = False
         #terminated = np.array_equal(self._agent_location, self._target_location)
-        reward = 1 if terminated else 0  # Binary sparse rewards #@fix?
+        reward = 1 if at_target else 0  # Binary sparse rewards #@fix?
         observation = self._get_obs()
         info = self._get_info()
 
         if self.render_mode == "human":
             self._render_frame(sightlines=self.draw_sightlines)
 
-        return observation, reward, terminated, False, info
+        self.update_agent_arc_info()
+
+        return observation, reward, False, terminated, info
 
     def render(self, sightlines: bool = True):
         if self.render_mode == "rgb_array":
@@ -470,10 +577,10 @@ class MazeEnv(gym.Env):
             ),
         )
         if len(self.positions) > 0:
-            for position in self.positions:
+            for position in self.positions[-min([10000, max([len(self.positions) - 1, 1])]):]:
                 pygame.draw.circle(
                     canvas,
-                    (255, 0, 0),
+                    (255, 0, 200),
                     position,
                     pix_square_size * 1,
                 )
@@ -574,7 +681,7 @@ if __name__ == "__main__":
     recorder = ScreenRecorder(100)  # pass your desired fps
     recorder.start_rec()  # start recording
 
-    while not terminated and step_count < 10000:
+    while not terminated:
         # Choose random action
         action = env.action_space.sample()
 
@@ -591,15 +698,15 @@ if __name__ == "__main__":
 
         print(f"Step {step_count} Action: {action}")
         print(f"Mask {masks}")
-        print(f"Observation: {observation}")
-        print(f"Reward: {reward}")
-        print(f"sightlines: {info['sightlines']}")
-        print(f"Current position: {info['current_position']}")
-        print(f"Previous position: {info['previous_position']}\n")
+        #print(f"Observation: {observation}")
+        #print(f"Reward: {reward}")
+        #print(f"sightlines: {info['sightlines']}")
+        #print(f"Current position: {info['current_position']}")
+        #print(f"Previous position: {info['previous_position']}\n")
 
         env.render()
     recorder.stop_rec()  # stop recording
-    recorder.save_recording("my_recording.mp4")  # saves the last recording
+    #recorder.save_recording("my_recording.mp4")  # saves the last recording
     env.close()
     print(f"Total Reward: {total_reward}")
 

@@ -11,11 +11,13 @@ from stable_baselines3.common.callbacks import StopTrainingOnNoModelImprovement,
 import os
 import numpy as np
 
+from pygame_screen_record import ScreenRecorder
+
 model_dir = "models"
 log_dir = "logs"
 
 
-def train():
+def train(save_to: str = "my_training_recording.mp4"):
     #env = make_vec_env("environment-v0", n_envs=12,
     #                   env_kwargs={'render_mode': 'human',
     #                               'fixed_target_location': np.array([110., 120.]),
@@ -30,13 +32,16 @@ def train():
                    arcs=(((60., 360.), (100., 100.), 40.),),
                    walls_form_polygon=True,
                    render_mode='human')
-
+    env.reset()
+    recorder = ScreenRecorder(100)  # pass your desired fps
+    recorder.start_rec()  # start recording
     # Increase ent_coef to encourage exploration, this resulted in a better solution.
-    model = MaskablePPO('MultiInputPolicy', env, verbose=1, device='cpu', tensorboard_log=log_dir, ent_coef=0.05)
+    model = MaskablePPO('MultiInputPolicy', env, n_steps=2048, batch_size=64, n_epochs=10,
+                        verbose=1, device='cpu', tensorboard_log=log_dir, ent_coef=0.05)
 
     eval_callback = MaskableEvalCallback(
         env,
-        eval_freq=100_000,
+        eval_freq=int(1000),
         # callback_on_new_best = StopTrainingOnRewardThreshold(reward_threshold=???, verbose=1)
         # callback_after_eval  = StopTrainingOnNoModelImprovement(max_no_improvement_evals=???, min_evals=???, verbose=1)
         verbose=1,
@@ -47,7 +52,11 @@ def train():
     total_timesteps: pass in a very large number to train (almost) indefinitely.
     callback: pass in reference to a callback fuction above
     """
-    model.learn(total_timesteps=int(2048*5), callback=eval_callback)
+    model.learn(total_timesteps=int(2048*30))#, callback=eval_callback)
+
+    recorder.stop_rec()
+    recorder.save_recording(save_to)
+    env.close()
 
 
 def test(model_name, render=True):

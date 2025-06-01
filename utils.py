@@ -1,6 +1,7 @@
 from typing import List, Tuple
 
 import numpy as np
+from matplotlib import pyplot as plt
 from numpy.typing import NDArray
 
 
@@ -30,3 +31,36 @@ def flatten_ll(ll: List[List]) -> List:
 
 def flatten_tll(tll: Tuple[List[List]]) -> List:
     return flatten_ll([flatten_ll(ll) for ll in tll])
+
+
+def uniform_distribution(n_sample: int,
+                         min_lim: float,
+                         max_lim: float) -> NDArray:
+    return np.random.uniform(min_lim, max_lim, n_sample)
+
+
+def normal_distribution(n_sample: int,
+                        mean: float,
+                        std: float,
+                        bounds: Tuple[float, float] = None) -> NDArray:
+    sample = np.random.normal(mean, std, n_sample)
+
+    if bounds is not None:
+        while not np.all(bounds[0] < sample < bounds[1]):
+            sample = np.random.normal(mean, std, n_sample)
+
+    return sample
+
+
+def binomial_distribution(n_sample: int,
+                          n: int,
+                          p: float,
+                          bounds: Tuple[float, float] = None) -> NDArray:
+    sample = np.random.binomial(n=n, p=p, size=n_sample)
+
+    if bounds is not None:
+        while not np.all(bounds[0] < sample) and np.all(sample < bounds[1]):
+            sample = np.random.binomial(n=n, p=p, size=n_sample)
+
+    return sample
+
