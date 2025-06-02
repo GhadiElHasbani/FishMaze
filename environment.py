@@ -58,7 +58,9 @@ class MazeEnv(gym.Env):
                  smart_forward_duration_dist: Distribution = None,
                  terminate_at_reward: bool = False,
                  terminate_after_n_steps: int = 10000,
-                 do_not_terminate: bool = False
+                 do_not_terminate: bool = False,
+                 n_steps_per_episode: int = 2048,
+                 add_text: bool = False
                  ):
         self.positions = []
 
@@ -91,6 +93,7 @@ class MazeEnv(gym.Env):
         self.terminate_after_n_steps = terminate_after_n_steps
         self.do_not_terminate = do_not_terminate
         self.steps_taken = 0
+        self.n_steps_per_episode = n_steps_per_episode
 
         self.window_size = 512  # The size of the PyGame window
 
@@ -110,12 +113,6 @@ class MazeEnv(gym.Env):
 
         # We have 3 actions, corresponding to "right", "forward", "left", "stop"
         self.action_space = spaces.Discrete(N_ACTIONS)
-
-        """
-        The following dictionary maps abstract actions from `self.action_space` to
-        the direction we will walk in if that action is taken.
-        i.e. 0 corresponds to "right", 1 to "up" etc.
-        """
 
         self.walls = walls
         self.segments = [shapely.LineString(self.walls[segment_id]) for segment_id in range(len(self.walls))] if self.walls is not None else None
@@ -151,6 +148,8 @@ class MazeEnv(gym.Env):
         assert render_mode is None or render_mode in self.metadata["render_modes"]
         self.render_mode = render_mode
 
+        self.add_text = add_text
+
         """
         If human-rendering is used, `self.window` will be a reference
         to the window that we draw to. `self.clock` will be a clock that is used
@@ -160,7 +159,6 @@ class MazeEnv(gym.Env):
         """
         self.window = None
         self.clock = None
-
 
         self.reset()
 
@@ -545,7 +543,7 @@ class MazeEnv(gym.Env):
 
         self.update_agent_arc_info()
 
-        return observation, reward, False, terminated, info
+        return observation, reward, terminated, False, info
 
     def render(self, sightlines: bool = True):
         if self.render_mode == "rgb_array":
@@ -634,6 +632,16 @@ class MazeEnv(gym.Env):
                     width=3
                 )
 
+        # plot steps and episode counts
+        if self.window is not None and self.add_text:
+            pygame.font.init()
+            my_font = pygame.font.SysFont('Comic Sans MS', 20)
+            n_steps_text = my_font.render(f'step: {self.steps_taken}', True, (0, 0, 0))
+            self.window.blit(n_steps_text, (self.window_size - 200, self.window_size - 200))
+            n_episodes_text = my_font.render(f'episode: {int(np.ceil(self.steps_taken/self.n_steps_per_episode))}', True, (0, 0, 0))
+            self.window.blit(n_episodes_text, (self.window_size - 200, self.window_size - 150))
+            pygame.display.update()
+
         if self.render_mode == "human":
             # The following line copies our drawings from `canvas` to the visible window
             self.window.blit(canvas, canvas.get_rect())
@@ -652,6 +660,7 @@ class MazeEnv(gym.Env):
         if self.window is not None:
             pygame.display.quit()
             pygame.quit()
+        self.positions = np.vstack(self.positions)
 
 
 def check_my_env():
@@ -681,7 +690,7 @@ if __name__ == "__main__":
     recorder = ScreenRecorder(100)  # pass your desired fps
     recorder.start_rec()  # start recording
 
-    while not terminated:
+    while not terminated and step_count <= 1000:
         # Choose random action
         action = env.action_space.sample()
 
