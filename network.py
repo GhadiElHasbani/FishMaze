@@ -13,11 +13,16 @@ import numpy as np
 
 from pygame_screen_record import ScreenRecorder
 
+from environment_plotter import EnvironmentPlotter
+
 model_dir = "models"
 log_dir = "logs"
 
 
-def train(save_to: str = "my_training_recording.mp4"):
+def train(n_steps_per_episode: int = 2048, n_episodes: int = 30,
+          render: bool = False,
+          save_pygame_animation: bool = False,
+          save_to: str = "my_training_recording.mp4"):
     #env = make_vec_env("environment-v0", n_envs=12,
     #                   env_kwargs={'render_mode': 'human',
     #                               'fixed_target_location': np.array([110., 120.]),
@@ -31,32 +36,28 @@ def train(save_to: str = "my_training_recording.mp4"):
                    walls=([[10., 10.], [400., 10.]], [[400., 10.], [450., 60.]], [[450., 60.], [60., 450.]], [[60., 450.], [10., 400.]], [[10., 400.], [10., 10.]]),
                    arcs=(((60., 360.), (100., 100.), 40.),),
                    walls_form_polygon=True,
-                   render_mode='human')
+                   render_mode='human' if render else None,
+                   n_steps_per_episode=n_steps_per_episode,
+                   terminate_after_n_steps=int(n_steps_per_episode*n_episodes),
+                   do_not_terminate=True)
     env.reset()
-    recorder = ScreenRecorder(100)  # pass your desired fps
-    recorder.start_rec()  # start recording
+
+    if save_pygame_animation:
+        recorder = ScreenRecorder(100)  # pass your desired fps
+        recorder.start_rec()  # start recording
     # Increase ent_coef to encourage exploration, this resulted in a better solution.
-    model = MaskablePPO('MultiInputPolicy', env, n_steps=2048, batch_size=64, n_epochs=10,
-                        verbose=1, device='cpu', tensorboard_log=log_dir, ent_coef=0.05)
+    model = MaskablePPO('MultiInputPolicy', env, n_steps=n_steps_per_episode, batch_size=64, n_epochs=10,
+                        learning_rate=3e-4,
+                        verbose=1, device='cpu', ent_coef=0.05)
 
-    eval_callback = MaskableEvalCallback(
-        env,
-        eval_freq=int(1000),
-        # callback_on_new_best = StopTrainingOnRewardThreshold(reward_threshold=???, verbose=1)
-        # callback_after_eval  = StopTrainingOnNoModelImprovement(max_no_improvement_evals=???, min_evals=???, verbose=1)
-        verbose=1,
-        best_model_save_path=os.path.join(model_dir, 'MaskablePPO'),
-    )
+    model.learn(total_timesteps=int(n_steps_per_episode*n_episodes))
 
-    """
-    total_timesteps: pass in a very large number to train (almost) indefinitely.
-    callback: pass in reference to a callback fuction above
-    """
-    model.learn(total_timesteps=int(2048*30))#, callback=eval_callback)
-
-    recorder.stop_rec()
-    recorder.save_recording(save_to)
+    if save_pygame_animation:
+        print("Saving recording...")
+        recorder.stop_rec()
+        recorder.save_recording(save_to)
     env.close()
+    return env
 
 
 def test(model_name, render=True):
@@ -72,7 +73,6 @@ def test(model_name, render=True):
     rewards = 0
     # Run a test
     obs, _ = env.reset()
-    terminated = False
 
     while True:
         action_masks = get_action_masks(env)
@@ -87,4 +87,8 @@ def test(model_name, render=True):
 
 
 if __name__ == '__main__':
-    train()
+    n_steps_per_episode = 2048
+    i = 0
+    env = train(save_to=f"my_training_recording{i + 1}.mp4", n_steps_per_episode=n_steps_per_episode, n_episodes=16*10)
+    environment_plotter = EnvironmentPlotter(env, n_steps_per_episode=n_steps_per_episode)
+    environment_plotter.plot_episode_grid(save_dir='agents/agent_3e-4_160')
