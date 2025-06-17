@@ -110,3 +110,47 @@ class EnvironmentPlotter:
                     plt.show()
                 plt.close()
 
+    def plot_tube_metrics(self,
+                          save_dir: str = "agent", save: bool = True,
+                          show: bool = True):
+
+        fig = plt.figure(figsize=(15, 15), dpi=100)
+        gs = GridSpec.GridSpec(3, 1)
+
+        ax_total_steps = fig.add_subplot(gs[0, 0])
+        ax_count_enters = fig.add_subplot(gs[1, 0])
+        ax_total_rewards = fig.add_subplot(gs[2, 0])
+        for arc in range(len(self.network.env.unwrapped.arcs)):
+
+            total_steps = []
+            count_enters = []
+            total_rewards = []
+            for episode in range(self.network.n_episodes):
+                episode_filter = np.logical_and((episode + 1)*self.n_steps_per_episode > np.array(self.network.env.unwrapped.arc_entered_step[arc]),
+                                                np.array(self.network.env.unwrapped.arc_entered_step[arc]) >= 1 + episode * self.n_steps_per_episode)
+                total_steps.append(np.sum(np.array(self.network.env.unwrapped.in_arc_duration[arc])[episode_filter]))
+                count_enters.append(np.sum(episode_filter))
+                total_rewards.append(np.sum(np.array(self.network.env.unwrapped.reward_acheived_while_in_arc[arc])[episode_filter]))
+
+            ax_total_steps.plot(np.arange(self.network.n_episodes), total_steps)
+            ax_total_steps.set_ylabel("Total steps in tube")
+            ax_count_enters.plot(np.arange(self.network.n_episodes), count_enters)
+            ax_count_enters.set_ylabel("Times entered tube")
+            ax_total_rewards.plot(np.arange(self.network.n_episodes), total_rewards)
+            ax_total_rewards.set_ylabel("Total reward")
+
+        ax_total_steps.set_xticks([])
+        ax_count_enters.set_xticks([])
+        ax_total_rewards.set_xlabel("# Episode")
+
+        set_fontsize(fig, 20)
+
+        plt.suptitle("$c_{entropy}$ = " + f"{self.network.ent_coef}, learning rate = {self.network.learning_rate}, " + "$N_{episodes}$" + f" = {self.network.n_episodes}",
+                     fontsize=35)
+
+        if save:
+            plt.savefig('/'.join([save_dir, f'tube_metrics.png']))
+        if show:
+            plt.show()
+        plt.close(fig)
+
