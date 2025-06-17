@@ -1,8 +1,5 @@
 # gymnasium_env/envs/grid_world.py
 from enum import Enum
-from typing import Tuple
-
-import numpy as np
 import pygame
 
 import gymnasium as gym
@@ -60,6 +57,8 @@ class MazeEnv(gym.Env):
                  terminate_after_n_steps: int = 10000,
                  do_not_terminate: bool = False,
                  n_steps_per_episode: int = 2048,
+                 reset_after_n_steps: int = None,
+                 reset_after_n_consecutive_rewards: int = None,
                  add_text: bool = False
                  ):
         self.positions = []
@@ -67,6 +66,7 @@ class MazeEnv(gym.Env):
         self.draw_sightlines = draw_sightlines
 
         self.reward_radius = reward_radius
+        self.reward = 0
 
         self.include_along_action = include_along_action
         self.stay_in_along_for_n_steps = stay_in_along_for_n_steps
@@ -144,11 +144,16 @@ class MazeEnv(gym.Env):
         self.arc_entered_step = [[] for _ in range(len(self.arcs))]
         self.in_arc_duration = [[] for _ in range(len(self.arcs))]
         self.reward_acheived_while_in_arc = [[] for _ in range(len(self.arcs))]
+        self.in_arc = [False for _ in range(len(self.arcs))]
 
         assert render_mode is None or render_mode in self.metadata["render_modes"]
         self.render_mode = render_mode
 
         self.add_text = add_text
+
+        self.reset_after_n_steps = reset_after_n_steps
+        self.reset_after_n_consecutive_rewards = reset_after_n_consecutive_rewards
+        self.consecutive_rewards = 0
 
         """
         If human-rendering is used, `self.window` will be a reference
@@ -271,7 +276,10 @@ class MazeEnv(gym.Env):
             if current_trajectory.intersects(polygon):
                 self.tmp_agent_location = np.array(current_trajectory.intersection(polygon).coords[0])
             elif np.any([current_trajectory.intersects(arc) for arc in self.arcs]):
-                self.tmp_agent_location = np.array(current_trajectory.intersection(self.arcs[np.argwhere([current_trajectory.intersects(arc) for arc in self.arcs])[0][0]]).coords[0])
+                try:
+                    self.tmp_agent_location = np.array(current_trajectory.intersection(self.arcs[np.argwhere([current_trajectory.intersects(arc) for arc in self.arcs])[0][0]]).coords[0])
+                except NotImplementedError:
+                    self.tmp_agent_location = np.array(current_trajectory.intersection(self.arcs[np.argwhere([current_trajectory.intersects(arc) for arc in self.arcs])[0][0]]).geoms[0].coords[0])
             else:
                 self.tmp_agent_location = None
         if current_trajectory.intersects(shapely.polygonize(self.segments).geoms[0].exterior) or np.any(
@@ -319,6 +327,11 @@ class MazeEnv(gym.Env):
     def update_agent_position(self, action):
         # Map the action (element of {0,1,2,3}) to the direction we walk in
         self.positions.append(self._agent_location)
+        if isinstance(action, np.ndarray):
+            try:
+                action = int(action[0])
+            except IndexError:
+                action = int(action)
         direction = self._action_to_direction[action]
         # We use `np.clip` to make sure we don't leave the grid
         new_agent_location = self._agent_location + direction
@@ -422,22 +435,23 @@ class MazeEnv(gym.Env):
         }
 
     def update_agent_arc_info(self):
-        in_arc = [False for _ in range(len(self.arcs))]
         # Check time spent in arc
+        if self.steps_taken % (self.n_steps_per_episode - 1) == 0:
+            self.in_arc = [False for _ in range(len(self.arcs))]
+
         for i, arc in enumerate(self.arc_polygons):
             if arc.contains(shapely.Point(*self._agent_location)):
-                if in_arc[i]:
+                if self.in_arc[i]:
                     self.in_arc_duration[i][-1] += 1
-                    if reward > 0:
+                    if self.reward > 0:
                         self.reward_acheived_while_in_arc[i][-1] += 1
                 else:
                     self.arc_entered_step[i].append(self.steps_taken)
                     self.in_arc_duration[i].append(1)
-                    self.reward_acheived_while_in_arc[i].append(0)
-                    in_arc[i] = True
+                    self.reward_acheived_while_in_arc[i].append(self.reward)
+                    self.in_arc[i] = True
             else:
-                if in_arc[i]:
-                    in_arc[i] = False
+                self.in_arc[i] = False
 
     def action_masks(self):
         action_mask = np.ones(N_ACTIONS)
@@ -513,9 +527,14 @@ class MazeEnv(gym.Env):
         if self.render_mode == "human":
             self._render_frame(sightlines=self.draw_sightlines)
 
+        self.in_arc = [False for _ in range(len(self.arcs))]
+
+        self.consecutive_rewards = 0
+
         return observation, info
 
     def step(self, action):
+
         if action == N_ACTIONS - 1 and self.include_along_action:
             self.stay_along_count += 1
             self.started_along_action = True
@@ -534,7 +553,8 @@ class MazeEnv(gym.Env):
         if self.do_not_terminate:
             terminated = False
         #terminated = np.array_equal(self._agent_location, self._target_location)
-        reward = 1 if at_target else 0  # Binary sparse rewards #@fix?
+        self.reward = 1 if at_target else 0  # Binary sparse rewards #@fix?
+        self.consecutive_rewards = self.consecutive_rewards + 1 if at_target else 0
         observation = self._get_obs()
         info = self._get_info()
 
@@ -543,7 +563,14 @@ class MazeEnv(gym.Env):
 
         self.update_agent_arc_info()
 
-        return observation, reward, terminated, False, info
+        if self.reset_after_n_steps is not None and self.steps_taken % self.reset_after_n_steps == 0:
+            print(f"reset at step {self.steps_taken}")
+            self.reset()
+
+        if self.reset_after_n_consecutive_rewards is not None and self.consecutive_rewards >= self.reset_after_n_consecutive_rewards:
+            self.reset()
+
+        return observation, self.reward, terminated, False, info
 
     def render(self, sightlines: bool = True):
         if self.render_mode == "rgb_array":
