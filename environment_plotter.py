@@ -154,3 +154,14 @@ class EnvironmentPlotter:
             plt.show()
         plt.close(fig)
 
+    def plot_learning_curve(self, save_dir: str, save: bool = True, show: bool = True):
+        progress_df = pd.read_csv(os.path.join(self.network.log_dir, 'progress.csv'))
+        plt.plot(np.arange(len(progress_df)), progress_df.loc[:, 'train/loss'])
+        plt.xlabel("# Episode")
+        plt.ylabel("Loss")
+        plt.title("$c_{entropy}$ = " + f"{self.network.ent_coef}, learning rate = {self.network.learning_rate}, " + "$N_{episodes}$" + f" = {self.network.n_episodes}")
+
+        if save:
+            plt.savefig('/'.join([save_dir, f'learning_curve.png']))
+        if show:
+            plt.show()
