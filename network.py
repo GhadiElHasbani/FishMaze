@@ -1,94 +1,105 @@
+import numpy as np
+from typing import Tuple, List
+from numpy.typing import NDArray
+
 import gymnasium as gym
 from environment import MazeEnv
 from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.utils import get_action_masks
-
-from stable_baselines3.common.vec_env.subproc_vec_env import SubprocVecEnv
-from stable_baselines3.common.env_util import make_vec_env
-from sb3_contrib.common.maskable.callbacks import  MaskableEvalCallback
-from stable_baselines3.common.callbacks import StopTrainingOnNoModelImprovement, StopTrainingOnRewardThreshold
-
-import os
-import numpy as np
+from stable_baselines3.common.logger import configure
 
 from pygame_screen_record import ScreenRecorder
 
-from environment_plotter import EnvironmentPlotter
 
-model_dir = "models"
-log_dir = "logs"
+class Network:
 
+    def __init__(self,
+                 fixed_target_location: NDArray[float] = np.array([90., 100.]),
+                 walls: Tuple[List[List[float]]] = ([[10., 10.], [400., 10.]], [[400., 10.], [450., 60.]], [[450., 60.], [60., 450.]],
+                              [[60., 450.], [10., 400.]], [[10., 400.], [10., 10.]]),
+                 arcs: Tuple[Tuple[Tuple[float, float], Tuple[float, float], float]] = (((60., 360.), (100., 100.), 40.),),
+                 n_steps_per_episode: int = 2048, n_episodes: int = 30,
+                 learning_rate: float = 3e-4, ent_coef: float = 0.05,
+                 reset_after_n_steps: int = None,
+                 reset_after_n_consecutive_rewards: int = None,
+                 log_dir: str = None,
+                 render: bool = True):
 
-def train(n_steps_per_episode: int = 2048, n_episodes: int = 30,
-          render: bool = False,
-          save_pygame_animation: bool = False,
-          save_to: str = "my_training_recording.mp4"):
-    #env = make_vec_env("environment-v0", n_envs=12,
-    #                   env_kwargs={'render_mode': 'human',
-    #                               'fixed_target_location': np.array([110., 120.]),
-    #                               'walls': ([[10., 10.], [500., 10.]], [[500., 10.], [10., 500.]], [[10., 500.], [10., 10.]]),
-    #                               'arcs': (((0., 300.), (100., 100.), 50.),),
-    #                               'walls_form_polygon': True},
-    #                   vec_env_cls=SubprocVecEnv)
+        self.n_steps_per_episode = n_steps_per_episode
+        self.n_episodes = n_episodes
+        self.render = render
+        self.total_timesteps = int(n_steps_per_episode * n_episodes)
 
-    env = gym.make("environment-v0",
-                   fixed_target_location=np.array([90., 100.]),
-                   walls=([[10., 10.], [400., 10.]], [[400., 10.], [450., 60.]], [[450., 60.], [60., 450.]], [[60., 450.], [10., 400.]], [[10., 400.], [10., 10.]]),
-                   arcs=(((60., 360.), (100., 100.), 40.),),
-                   walls_form_polygon=True,
-                   render_mode='human' if render else None,
-                   n_steps_per_episode=n_steps_per_episode,
-                   terminate_after_n_steps=int(n_steps_per_episode*n_episodes),
-                   do_not_terminate=True)
-    env.reset()
+        env = gym.make("environment-v0",
+                       fixed_target_location=fixed_target_location,
+                       walls=walls,
+                       arcs=arcs,
+                       walls_form_polygon=True,
+                       render_mode='human' if self.render else None,
+                       n_steps_per_episode=self.n_steps_per_episode,
+                       terminate_after_n_steps=self.total_timesteps,
+                       reset_after_n_steps=reset_after_n_steps,
+                       reset_after_n_consecutive_rewards=reset_after_n_consecutive_rewards,
+                       do_not_terminate=True)
+        env.reset()
 
-    if save_pygame_animation:
-        recorder = ScreenRecorder(100)  # pass your desired fps
-        recorder.start_rec()  # start recording
-    # Increase ent_coef to encourage exploration, this resulted in a better solution.
-    model = MaskablePPO('MultiInputPolicy', env, n_steps=n_steps_per_episode, batch_size=64, n_epochs=10,
-                        learning_rate=3e-4,
-                        verbose=1, device='cpu', ent_coef=0.05)
+        self.learning_rate = learning_rate
+        self.ent_coef = ent_coef
 
-    model.learn(total_timesteps=int(n_steps_per_episode*n_episodes))
+        self.log_dir = f'logs/agent_{self.learning_rate}_{self.n_episodes}_{ent_coef}/' if log_dir is None else log_dir
 
-    if save_pygame_animation:
-        print("Saving recording...")
-        recorder.stop_rec()
-        recorder.save_recording(save_to)
-    env.close()
-    return env
+        self.env = env
 
+    def train(self,
+              seed: int = None,
+              save_pygame_animation: bool = False,
+              save_fps: int = 100,
+              save_to: str = "my_training_recording.mp4",
+              save_model: bool = True,
+              save_model_to: str = "my_model"):
 
-def test(model_name, render=True):
-    env = gym.make("environment-v0",
-                   fixed_target_location=np.array([90., 100.]),
-                   walls=([[10., 10.], [400., 10.]], [[400., 10.], [450., 60.]], [[450., 60.], [60., 450.]], [[60., 450.], [10., 400.]], [[10., 400.], [10., 10.]]),
-                   arcs=(((60., 360.), (100., 100.), 40.),),
-                   walls_form_polygon=True,
-                   render_mode='human')
-    # Load model
-    model = MaskablePPO.load(f'models/MaskablePPO/{model_name}', env=env)
+        if save_pygame_animation:
+            recorder = ScreenRecorder(save_fps)  # pass your desired fps
+            recorder.start_rec()  # start recording
+        # Increase ent_coef to encourage exploration, this resulted in a better solution.
+        model = MaskablePPO('MultiInputPolicy', self.env, n_steps=self.n_steps_per_episode, batch_size=64, n_epochs=10,
+                            learning_rate=self.learning_rate,
+                            verbose=1, device='cpu', ent_coef=self.ent_coef,
+                            seed=seed)
+        logger = configure(self.log_dir, ["stdout", "csv"])
+        model.set_logger(logger)
+        model.learn(total_timesteps=self.total_timesteps)
 
-    rewards = 0
-    # Run a test
-    obs, _ = env.reset()
+        if save_model:
+            model.save(save_model_to)
 
-    while True:
-        action_masks = get_action_masks(env)
-        action, _ = model.predict(observation=obs, deterministic=True, action_masks=action_masks) # Turn on deterministic, so predict always returns the same behavior
-        obs, reward, terminated, _, _ = env.step(action)
-        rewards += reward
+        if save_pygame_animation:
+            print("Saving recording...")
+            recorder.stop_rec()
+            recorder.save_recording(save_to)
 
-        if terminated:
-            break
+        self.env.close()
 
-    print(f"Total rewards: {rewards}")
+    def test(self, model_path, deterministic: bool = False):
+        model = MaskablePPO.load(model_path, env=self.env)
+        logger = configure(self.log_dir, ["stdout", "csv"])
+        model.set_logger(logger)
+        rewards = 0
+        # Run a test
+        obs, _ = self.env.reset()
 
+        count = 0
+        while True and count <= self.total_timesteps:
+            action_masks = get_action_masks(self.env)
+            action, _ = model.predict(observation=obs, deterministic=deterministic,
+                                      action_masks=action_masks)
+            obs, reward, terminated, _, _ = self.env.step(action)
+            rewards += reward
 
-if __name__ == '__main__':
-    n_steps_per_episode = 2048
-    i = 0
-    env = train(save_to=f"my_training_recording{i + 1}.mp4", n_steps_per_episode=n_steps_per_episode, n_episodes=16*10)
-    environment_plotter = EnvironmentPlotter(env, n_steps_per_episode=n_steps_per_episode)
-    environment_plotter.plot_episode_grid(save_dir='agents/agent_3e-4_160')
+            if terminated:
+                break
+
+            count += 1
+
+        print(f"Total rewards: {rewards}")
+
